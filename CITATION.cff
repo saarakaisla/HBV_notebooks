@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+
+title: "HBV optimization tool"
+
+message: >
+  If you use this software, please cite it using the metadata below.
+  A Zenodo DOI will be provided when available.
+
+type: software
+
+authors:
+  - given-names: "Saara-Kaisla"
+    family-names: "Kangas"
+    affiliation: "Aalto University"
+    email: "saara-kaisla.kangas@aalto.fi"
+    orcid: "https://orcid.org/0000-0000-0000-0000"
+
+
+
+identifiers:
+  - type: url
+    value: "https://github.com/saarakaisla/hbv_optimization_tool"
+    description: GitHub repository
+
+
+
+repository-code: "https://github.com/saarakaisla/hbv_optimization_tool"
+
+url: "https://github.com/saarakaisla/hbv_optimization_tool"
+
+abstract: >
+  Short project description
+
+keywords:
+  - research
+  - open-science
+  - reproducibility
+
+license: "MIT"
+
+version: "0.1.0"
+
+date-released: "2026"

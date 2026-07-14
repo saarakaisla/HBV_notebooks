@@ -5,4 +5,4 @@ geopandas
 pandas
 numpy
 matplotlib
-scikit-learn
+netCDF4

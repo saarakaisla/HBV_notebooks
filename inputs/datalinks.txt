@@ -1,0 +1,2 @@
+https://wwwd3.ymparisto.fi/d3/gis_data/spesific/valumaalueet.zip
+https://wwwd3.ymparisto.fi/d3/Static_rs/spesific/clc2018eu25ha.zip

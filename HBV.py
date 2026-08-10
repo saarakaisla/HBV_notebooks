@@ -1,0 +1,344 @@
+import dataclasses
+from dataclasses import dataclass, field
+import numpy as np
+import matplotlib.pyplot as plt
+import pandas as pd
+from pandas import DataFrame
+import datetime as dt
+
+@dataclass
+class MeasuredData:
+    date: list[dt.date]      # date (YYYY-MM-DD)
+    temp: list[float]        # temperature (°C)
+    precip: list[float]      # precipitation (mm/d)
+    pet: list[float]         # potential evapotranspiration (mm/d)
+    obs_sd: list[float]      # observed snow depth (cm)
+    obs_q: list[float]       # observed runoff (mm/d)
+
+@dataclass
+class SimulatedData:
+    soil_moisture: list[float] = field(default_factory=list)  # simulated daily soil moisture (mm)
+    interception: list[float] = field(default_factory=list)   # simulated interception (mm)
+    evap: list[float] = field(default_factory=list)           # simulated actual evapotranspiration (mm)
+    runoff: list[float] = field(default_factory=list)         # simulated daily runoff with delay (mm)
+    swe: list[float] = field(default_factory=list)            # simulated snow water equivalent (mm)
+    upper_zone: list[float] = field(default_factory=list)     # simulated daily soil upper storage (mm)
+    lower_zone: list[float] = field(default_factory=list)     # simulated daily soil lower storage (mm)
+    snow_depth: list[float] = field(default_factory=list)     # simulated snow depth (cm)
+    
+@dataclass
+class SnowParams:
+    temp_lower: float        # Tmin — Lower temperature limit for snow/rain (°C)
+    temp_upper: float        # Tmax — Upper temperature limit for snow/rain (°C)
+    rain_corr: float         # cr — rainfall correction factor
+    snow_corr: float         # cs — snowfall correction factor
+    melt_rate: float         # kd — degree-day snowmelt factor (mm/°C/d)
+    freeze_rate: float       # kf — refreezing factor (mm/°C/d)
+    interception: float      # interception fraction
+    liq_retention: float     # lmax — Liquid water retention parameter
+    snow_density: float      # snow density (g/cm3)
+
+@dataclass
+class SoilParams:
+    field_capacity: float    # fc — field capacity / maximum soil moisture storage (m) -> (mm)
+    lp_limit: float          # lp — limit for potential evapotranspiration UNITLESS
+    beta: float              # Beta Parameter in soil routine
+    uz_limit: float          # uzl — upper zone storage limit (m) -> (mm)
+    percolation: float       # perc — percolation form upper zone to lower zone (m/d) -> (mm/d)
+    crop_coeff: float        # ccoeff — crop coefficient for PET
+    imperviousness: float    # fraction of impervious area
+
+@dataclass
+class RoutingParams:
+    k0: float                # fast recession coefficient (1/d)
+    k1: float                # upper zone recession coefficient (1/d)
+    k2: float                # baseflow recession coefficient (1/d)
+    maxbas: int              # triangular routing width (hours)
+
+@dataclass
+class ModelState:
+    sweice: float = 0.0          # initial snow water equivalent ice (mm)
+    sweliq: float = 0.0          # snow water equivalent liquid (mm)
+    soil_moisture: float = 0.0   # initial soil moisture box (mm)
+    upper_zone: float = 0.0      # initial soil moisture upper zone (mm)
+    lower_zone: float = 0.0      # initial soil moisture lower zone (mm)
+    routing_delay: np.ndarray = field(default_factory=lambda: np.zeros(100))
+    
+@dataclass
+class LandUseConfig:
+    name: str                 # "agricultural", "forest", "urban"
+    area_fraction: float      # catchment fraction for this land use
+    snow: SnowParams
+    soil: SoilParams
+    routing: RoutingParams
+    state: ModelState
+    simulations: SimulatedData
+
+def load_parameters(parameters: pd.DataFrame):
+    '''
+    Loads the initial hbv parameter values from filepath
+    Saves the parameters to dataclasses
+    '''
+    df = parameters
+    
+    # Extract columns for each land use
+    agric  = df['Value_Agric'].values
+    forest = df['Value_Forest'].values
+    urban  = df['Value_Urban'].values
+    
+    land_use_columns = [
+        ('agricultural', agric),
+        ('forest',       forest),
+        ('urban',        urban),
+    ]
+    
+    # Land use fractions are on row 25 (index 24)
+    fractions = [agric[24], forest[24], urban[24]]
+    
+    land_use_params = []
+    for (name, p), fraction in zip(land_use_columns, fractions):
+        lu = LandUseConfig(
+            name=name,
+            area_fraction=fraction,
+            snow=SnowParams(
+                temp_lower    = p[0],   # Tmin °C
+                temp_upper    = p[1],   # Tmax °C
+                rain_corr     = p[2],   # cr
+                snow_corr     = p[3],   # cs
+                interception  = p[4],   # interception fraction
+                melt_rate     = p[5],   # kd mm/°C/d
+                freeze_rate   = p[6],   # kf mm/°C/d
+                liq_retention = p[7],   # Lmax
+                snow_density  = p[22],  # bulk snow density g/cm3
+            ),
+            soil=SoilParams(
+                field_capacity = p[8],   # FC mm
+                lp_limit       = p[9],   # LP
+                beta           = p[10],  # Beta
+                uz_limit       = p[11],  # UZL mm
+                percolation    = p[12],  # PERC mm/d
+                crop_coeff     = p[17],  # crop coefficient
+                imperviousness = p[23],  # imperviousness fraction
+            ),
+            routing=RoutingParams(
+                k0     = p[13],       # K0 1/d
+                k1     = p[14],       # K1 1/d
+                k2     = p[15],       # K2 1/d
+                maxbas = int(p[16]),  # MaxBas h
+            ),
+            state=ModelState(
+                sweice        = p[18],  # initial SWE mm
+                sweliq        = 0.0,
+                soil_moisture = p[19],  # initial soil moisture mm
+                upper_zone    = p[20],  # initial SUZ mm
+                lower_zone    = p[21],  # initial SLZ mm
+            ),
+            simulations=SimulatedData(),
+        )
+        land_use_params.append(lu)
+
+    return land_use_params
+
+
+def load_measurements(met_data: pd.DataFrame) -> MeasuredData:
+    '''
+    Loads the measured values from dataframe
+    '''
+    df = met_data
+
+    # Extract values
+    date = df.index
+    precip = df['Prec_mm/d'].values
+    temp = df['Tair_oC'].values
+    pet = df['Epot_mm/d'].values
+    obs_sd = df['MeasSnow_cm'].values
+    obs_q = df['MeasRunoff_mm/d'].values
+
+    measured = MeasuredData(
+        date=date,
+        temp=temp,
+        precip=precip,
+        pet=pet,
+        obs_sd=obs_sd,
+        obs_q=obs_q
+    )
+
+    return measured
+
+
+
+# Function to calculate the ordinates (y-values) for the runoff delay
+def calculate_ordinates(maxbas: int) -> np.ndarray:
+    if maxbas < 1:
+        raise ValueError(f"maxbas must be >= 1, got {maxbas}")
+
+    # restrict the delay to be maximum of 99
+    maxbas = min(int(maxbas), 99)
+
+    midpoint = maxbas / 2            # Calculate the mid highest point
+    i = np.arange(1, maxbas + 1)     # Array of maxbas hours from 0 to maxbas [1, 2, ..., maxbas]
+    
+    # Peak height - distance from center * slope
+    weights = 2/maxbas - abs(i - midpoint) * 4 / maxbas**2
+    weights = np.maximum(weights, 0)       # clip out negative values
+    weights /= weights.sum()               # normalise to sum = 1
+
+    return weights
+
+
+def snow_hourly_routine(
+    temp: float,   # °C
+    precip: float, # mm/d
+    state: ModelState,
+    snow: SnowParams,
+    dt: float,
+):
+    '''
+    Snow routine for hourly timestep
+    '''
+    # Calculate the fraction of rainfall
+    rain_fraction = np.clip(
+        (temp - snow.temp_lower) / (snow.temp_upper - snow.temp_lower),
+        0.0, 1.0
+    )
+    
+    precip_rain_full = precip * rain_fraction * snow.rain_corr         # corrected rainfall before interception (mm/d)
+    precip_snow_full = precip * (1 - rain_fraction) * snow.snow_corr   # corrected snowfall before interception (mm/d)
+    precip_rain = precip_rain_full * (1 - snow.interception)        # rainfall rate corrected and no interception (mm/d)
+    precip_snow = precip_snow_full * (1 - snow.interception)        # snowfall rate corrected and no interception (mm/d)
+    total_precip = precip_rain + precip_snow                        # total precipitation rate (mm/d)
+    interception = (precip_rain_full + precip_snow_full) * snow.interception  # water lost to interception (mm/d)
+
+    # Melting
+    melt = snow.melt_rate * max((temp - snow.temp_lower), 0.0)         # possible melt (mm/d)
+    ice = state.sweice/dt + precip_snow                                # total ice available to melt (mm/d)
+    # Full snowmelt
+    if melt > ice:
+        outflow = (state.sweice + state.sweliq) / dt + total_precip    # Outflow is the melted snowpack and total precipitation (mm/d)
+        state.sweice = 0.0
+        state.sweliq = 0.0
+
+        return state, outflow, interception
+    # Freezing
+    freeze = snow.freeze_rate * max((snow.temp_lower - temp), 0.0)     # possible freeze in snowpack (mm/d)
+    freeze = min(freeze, state.sweliq/dt)                              # check if the snowpack has enough liquid to freeze (mm/d)
+
+    # Update snowpack
+    state.sweliq += (precip_rain + melt - freeze) * dt   # (+mm/h)
+    state.sweice += (precip_snow - melt + freeze) * dt   # (+mm/h)
+    outflow = 0.0
+
+    # Drain excess liquid beyond retention capacity
+    liquid_capacity = snow.liq_retention * state.sweice    # How much current icepack can hold liquid (mm)
+
+    if state.sweliq > liquid_capacity: # If possible liquid in snow is more than liquid capacity the rest is outflow
+        outflow = (state.sweliq - liquid_capacity) / dt      # (mm/d)
+        state.sweliq = liquid_capacity                       # (mm)
+    return state, outflow, interception
+
+
+def soil_hourly_routine(
+    pet: float,  # mm/d
+    rainmelt: float, # mm/d
+    state: ModelState,
+    soil: SoilParams,
+    routing: RoutingParams,
+    dt: float,
+):
+    # Quick runoff from impervious surfaces
+    quickrunoff = soil.imperviousness * rainmelt         # (mm/d)
+    # Rain and snowmelt on pervious areas only
+    rainmelt_pervious = rainmelt - quickrunoff           # (mm/d)
+    # Actual evapotranspiration
+    relative_moisture = state.soil_moisture / (soil.field_capacity)   # (mm/mm)
+    eact = pet * min(relative_moisture / (soil.lp_limit), 1.0)        # (mm/d)
+
+    # No evapotranspiration if there is snowpack
+    if state.sweice > 0.0:
+        eact = 0.0
+    # Recharge to upper zone and infiltration into soil box
+    recharge = rainmelt_pervious * relative_moisture ** soil.beta      # (mm/d)
+    infiltration = rainmelt_pervious - recharge                        # (mm/d)
+    # Update soil moisture box
+    state.soil_moisture = max(state.soil_moisture + (infiltration - eact) * dt, 0.0)  # (mm)
+    # Fast runoff, excess above upper zone threshold
+    q0 = max(routing.k0 * (state.upper_zone - soil.uz_limit), 0.0)  # (1/d * (mm - mm) = mm/d)
+    # Slow runoff from upper zone
+    q1 = routing.k1 * state.upper_zone                               # (1/d * mm = mm/d)
+    # Percolation
+    available = state.upper_zone / dt + recharge - q0 - q1           # (mm/d)
+    perc = min(max(available, 0.0), soil.percolation)           # (mm/d)
+    # Update upper zone
+    state.upper_zone = max(state.upper_zone + (recharge - perc - q0 - q1)*dt, 0.0)   # (mm)
+    # Baseflow from lower zone
+    q2 = routing.k2 * state.lower_zone                               # (mm/d)
+    # Update lower zone
+    state.lower_zone = max(state.lower_zone + (perc - q2)*dt, 0.0)   # (mm)
+    
+    # Total runoff
+    return q0 + q1 + q2 + quickrunoff, eact   # (mm/d), (mm/d)
+
+
+def hbv_all( 
+    measured: MeasuredData, 
+    land_uses: list[LandUseConfig], 
+) -> list[float]:
+    days = len(measured.date)
+    hours = 24
+    dt = 1/hours # Daily timestep
+    for lu in land_uses: # Loop through HBV:s for different land uses
+        
+        # Calculate the delay function weights
+        weights = calculate_ordinates(lu.routing.maxbas)
+        # Daily loop
+        for day in range(days):
+            temp = measured.temp[day]                     # Daily emperature (°C)
+            precip = measured.precip[day]                 # Daily precipitation (mm/d)
+            pet = lu.soil.crop_coeff * measured.pet[day]  # Daily potential evapotranspiration (PET * crop coefficient) (mm/d)
+            
+            sumqdel = 0.0                                 # Daily delayed runoff
+            sum_interception = 0.0                        # Daily accumulated interception
+            sum_evap = 0.0                                # Daily accumulated actual ET
+            # Hourly loop
+            for hour in range(hours):
+                # Update snow state and calculate snow melt and rain (rainmelt)
+                # Returns land use state object, rainmelt (mm/d), and interception (mm/d)
+                lu.state, rainmelt, interception = snow_hourly_routine(temp, precip, lu.state, lu.snow, dt)
+                # Runoff rate from surface and soil storages, plus actual ET (mm/d)
+                q, eact = soil_hourly_routine(pet, rainmelt, lu.state, lu.soil, lu.routing, dt)
+
+                sum_interception += interception
+                sum_evap += eact
+
+                # Update the delayed runoff
+                # Add weighted runoff into the delay buffer
+                n = len(weights)
+                lu.state.routing_delay[:n] += weights * q
+                # Read the current output
+                delayed_q = lu.state.routing_delay[0]
+                sumqdel += delayed_q
+            
+                # Shift the buffer forward one step
+                lu.state.routing_delay[:-1] = lu.state.routing_delay[1:]
+                lu.state.routing_delay[-1]  = 0.0
+            
+            # Add daily values to simulated data
+            lu.simulations.soil_moisture.append(lu.state.soil_moisture) # (mm)
+            lu.simulations.upper_zone.append(lu.state.upper_zone) # (mm)
+            lu.simulations.lower_zone.append(lu.state.lower_zone)  # (mm)
+            lu.simulations.runoff.append(sumqdel/hours)  # (mm/d)
+            lu.simulations.interception.append(sum_interception/hours)  # (mm/d)
+            lu.simulations.evap.append(sum_evap/hours)  # (mm/d)
+            lu.simulations.swe.append(lu.state.sweice + lu.state.sweliq)  # (mm)
+            # Snow depth  snow_depth = SWE / snow_density
+            snow_depth = (lu.state.sweice + lu.state.sweliq) / (10 * lu.snow.snow_density) # (mm + mm) / (10 * (g/cm3))
+            lu.simulations.snow_depth.append(snow_depth)
+            
+        # Daily loop ends
+    # Land use loop ends
+    # Area-weighted catchment runoff
+    total_runoff = np.zeros(days)
+    for lu in land_uses:
+        total_runoff += lu.area_fraction * np.array(lu.simulations.runoff)
+    return total_runoff, land_uses
+
